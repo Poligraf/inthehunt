@@ -9,12 +9,12 @@ WHAT YOU MUST ADD
   the folder "world" (about 8 MB). The game starts by itself afterwards. No ROM data is shipped here.
 
 CONTROLS (cabinet)
-  Player 1: arrows move, A = button 1, B = button 2.   Player 2: PageUp/PageDown/Home/End = up/down/left/right,
-  K = button 1, L = button 2.   Buttons C-F do nothing in the game.
+  Player 1: arrows move, A = button 1 (shoot: torpedo), B = button 2 (charge: missile).
+  Player 2: PageUp/PageDown/Home/End = up/down/left/right, K = button 1 (shoot), L = button 2 (charge).
+  Buttons C-F do nothing in the game.
   Start (1 / 2): puts in a coin and starts. 1+2 together, or Select (I / 9): pause menu.
   In menus: arrows move, A (K) chooses, B (L) goes back, C/D (M/N) page, E (O) preview.
   Quit: hold Start and press D (button 4); or use EXIT in the menu.
-  (If button 1 and 2 are not what you expect, tell me: the game has two buttons, shot and depth charge.)
 
 SCREEN
   640x480: whole-number 2x.  1280x720: whole-number 3x (black bars at the sides).
