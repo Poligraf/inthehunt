@@ -3,7 +3,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <math.h>
+#if defined(__SSE__)
 #include <xmmintrin.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 #include "world_boss_light.h"
@@ -53,6 +55,13 @@ static unsigned long ticks;
 static uint8_t sound_rom[WORLD_AUDIO_ROM_SIZE], samples[524288], sound_state[WORLD_AUDIO_STATE_SIZE];
 static WorldGa20 pcm;
 static uint64_t sound_frame_phase, sound_timer_phase;
+#ifdef INTHEHUNT_PANDORY
+/* The panel refreshes at about 59.5 Hz and the board runs at 60.0 Hz: follow the display (0.8% slower) instead of
+   dropping a picture every couple of seconds. The audio controller absorbs the difference. */
+#define PACING_TOLERANCE 0.012
+#else
+#define PACING_TOLERANCE 0.006
+#endif
 static int sound_device;
 static const char *data_directory;
 static unsigned sound_gaps;
@@ -207,6 +216,9 @@ static WorldSceneFx scene_effects(void)
  * 240-line picture. */
 static int scene_scale(void)
 {
+#ifdef INTHEHUNT_PANDORY
+    return 1;   /* Pandory DX: the picture stays at its own size; the GPU scales it (never raise the internal size). */
+#endif
     if (settings.crt_shader || (settings.fx_enable && (settings.gfx_quality==WORLD_GFX_LOW || settings.fx_sunshadow || settings.fx_headlights))) return 1;
     int scale = world_window_scale();
     /* Two subpixel phases per arcade pixel match the two refreshes per
@@ -514,10 +526,21 @@ static void sound_frame_body(void);
    (far below 16-bit output precision) for the mixer only. */
 static void sound_frame(void)
 {
+#if defined(__SSE__)
     unsigned csr = _mm_getcsr();
     _mm_setcsr(csr | 0x8040u);          /* FTZ | DAZ */
     sound_frame_body();
     _mm_setcsr(csr);
+#elif defined(__arm__) && defined(__VFP_FP__)
+    /* ARM: the same flush-to-zero through FPSCR bit 24 (FZ). */
+    unsigned fpscr;
+    __asm__ __volatile__("vmrs %0, fpscr" : "=r"(fpscr));
+    __asm__ __volatile__("vmsr fpscr, %0" :: "r"(fpscr | (1u << 24)));
+    sound_frame_body();
+    __asm__ __volatile__("vmsr fpscr, %0" :: "r"(fpscr));
+#else
+    sound_frame_body();
+#endif
 }
 
 static void sound_frame_body(void)
@@ -2057,6 +2080,7 @@ load_game_data:
     world_ga20_reset(&pcm, samples, sizeof samples);
     world_scene_init(gfx1, gfx2);
     world_scene_init_impact_art(rom);
+#ifdef _WIN32
     /* A game, not a background task: keep Windows from parking it on the
        efficiency cores or slowing its clock when the window is not in front. */
     {
@@ -2068,6 +2092,7 @@ load_game_data:
         SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &power, sizeof power);
         SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     }
+#endif
     if ((timing_override || settings_status == WORLD_SETTINGS_MISSING) &&
         settings_status != WORLD_SETTINGS_NEWER_VERSION &&
         save_runtime_settings() != WORLD_SETTINGS_OK)
@@ -2226,7 +2251,7 @@ load_game_data:
             double hz = world_window_refresh_hz();
             double multiple = floor(hz * arcade_period / rate.QuadPart + 0.5);
             if (multiple >= 1 && multiple <= 8 &&
-                fabs(hz / multiple * arcade_period / rate.QuadPart - 1.0) <= 0.006)
+                fabs(hz / multiple * arcade_period / rate.QuadPart - 1.0) <= PACING_TOLERANCE)
                 period = rate.QuadPart * multiple / hz;
         }
         /* A stall (window drag, sleep, debugger) must not fast-forward the
@@ -2340,10 +2365,12 @@ finished:
 int wmain(int argc, wchar_t **wide_argv)
 {
     if (argc == 3 && !wcscmp(wide_argv[1], L"--import-rom")) return world_setup_import(wide_argv[2]);
+#ifdef _WIN32
     if (argc == 1) {
         DWORD process;
         if (GetConsoleProcessList(&process, 1) == 1) ShowWindow(GetConsoleWindow(), SW_HIDE);
     }
+#endif
     char **argv = calloc((size_t)argc + 1, sizeof *argv);
     if (!argv) return 1;
     int result = 1, converted = 0;

@@ -458,6 +458,14 @@ static int rebuild_manifest(const WorldRegionTable *t, const wchar_t *world)
 
 /* ---- archive members ---- */
 
+#ifndef _WIN32
+/* Pandory DX / Linux: there is no tar.exe; archives are decoded natively (ZIP and 7z). */
+static int run_tar(const wchar_t *directory, DWORD *exit_code)
+{
+    (void)directory; (void)exit_code;
+    return 0;
+}
+#else
 static int run_tar(const wchar_t *directory, DWORD *exit_code)
 {
     wchar_t system[MAX_PATH], tar[MAX_PATH + 16], command[MAX_PATH + 64];
@@ -500,6 +508,7 @@ static int run_tar(const wchar_t *directory, DWORD *exit_code)
     CloseHandle(null);
     return ok;
 }
+#endif
 
 static int wanted_size(const Import *im, uint64_t length)
 {

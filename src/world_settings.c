@@ -166,6 +166,13 @@ void world_settings_defaults(WorldSettings *settings)
     settings->light_strength = settings->shadow_strength = settings->depth_strength = 100;
     settings->shaft_strength = settings->rim_strength = settings->caustic_strength = 100;
     world_settings_apply_quality(settings,WORLD_GFX_HIGH);
+#ifdef INTHEHUNT_PANDORY
+    /* Pandory DX: the plain arcade picture (no enhancement effects: they cost CPU the Cortex-A7 does not have),
+       the board locked to the display, fullscreen. All of it stays changeable in the menu. */
+    settings->fx_enable = 0;
+    settings->pacing = 0;
+    settings->fullscreen = 1;
+#endif
     strcpy(settings->shader, "pixels");
     world_input_bindings_defaults(&settings->bindings);
 }

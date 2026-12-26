@@ -2,7 +2,11 @@
 #include "world_view.h"
 #include <windows.h>
 #include <math.h>
+#if defined(__SSE2__)
 #include <emmintrin.h>  /* SSE2 is baseline on the Windows x64 target. */
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -227,6 +231,13 @@ static DWORD WINAPI worker(void *index)
  * on hybrid CPUs. Ideal processors are hints; Windows retains scheduling
  * control. Respect the process affinity and use ordinary scheduling if
  * there are too few available high-performance cores. */
+#ifndef _WIN32
+/* Pandory DX / Linux: the kernel schedules the workers. */
+static void renderer_ideal_processors(DWORD ids[WORKERS+1])
+{
+    for(int i=0;i<=WORKERS;++i) ids[i]=MAXDWORD;
+}
+#else
 static void renderer_ideal_processors(DWORD ids[WORKERS+1])
 {
     DWORD size=0;
@@ -255,6 +266,7 @@ static void renderer_ideal_processors(DWORD ids[WORKERS+1])
     }
     free(data);
 }
+#endif
 
 static void parallel(void (*fn)(int, int), int rows)
 {
@@ -2333,6 +2345,7 @@ int world_scene_render(uint32_t *out, unsigned scale, double alpha, const WorldS
         size_t n = (size_t)g.ow * (size_t)(H * k);
         if (have_history) {
             /* Four BGRA pixels at once. 7/16 is the exact phosphor decay. */
+#if defined(__SSE2__)
             const __m128i zero = _mm_setzero_si128(), seven = _mm_set1_epi16(7);
             for (size_t i = 0; i < n; i += 4) {
                 __m128i old = _mm_loadu_si128((const __m128i *)(history + i));
@@ -2344,6 +2357,27 @@ int world_scene_render(uint32_t *out, unsigned scale, double alpha, const WorldS
                 _mm_storeu_si128((__m128i *)(out + i), color);
                 _mm_storeu_si128((__m128i *)(history + i), color);
             }
+#elif defined(__ARM_NEON)
+            /* NEON: widen the history bytes, 7/16 of each, saturate back, keep the brighter. */
+            for (size_t i = 0; i + 4 <= n; i += 4) {
+                uint8x16_t old = vld1q_u8((const uint8_t *)(history + i));
+                uint16x8_t lo = vshrq_n_u16(vmulq_n_u16(vmovl_u8(vget_low_u8(old)), 7), 4);
+                uint16x8_t hi = vshrq_n_u16(vmulq_n_u16(vmovl_u8(vget_high_u8(old)), 7), 4);
+                uint8x16_t color = vld1q_u8((const uint8_t *)(out + i));
+                color = vmaxq_u8(color, vcombine_u8(vqmovn_u16(lo), vqmovn_u16(hi)));
+                vst1q_u8((uint8_t *)(out + i), color);
+                vst1q_u8((uint8_t *)(history + i), color);
+            }
+#else
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t o = history[i], c = out[i], r = 0;
+                for (int sh = 0; sh < 32; sh += 8) {
+                    uint32_t d = ((o >> sh & 255) * 7) >> 4, v = c >> sh & 255;
+                    r |= (d > v ? d : v) << sh;
+                }
+                out[i] = r; history[i] = r;
+            }
+#endif
         } else {
             memcpy(history, out, n * sizeof *out);
         }
