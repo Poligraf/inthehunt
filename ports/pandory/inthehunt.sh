@@ -30,7 +30,8 @@ echo "audio: /tmp/alsa_device.cfg = $(cat /tmp/alsa_device.cfg 2>/dev/null), AUD
 echo "volume: mixer at $(amixer cget name='Master Playback Volume' 2>/dev/null | sed -n 's/.*: values=//p')" >> "$LOG"
 # INTHEHUNT_SCALE=integer|fit|stretch overrides the picture scale (default: whole-number, else fit; the 384x224 CRT mode fills the raster).
 # INTHEHUNT_VBLANK=0 paces by timer instead of the display's refresh.
-HOME="$GAME_DIR" ./"$BIN_NAME" "$@" >> "$LOG" 2>&1
+# INTHEHUNT_PROFILE=1 logs the frame timing every 120 frames (test builds; remove it for a release).
+HOME="$GAME_DIR" INTHEHUNT_PROFILE=1 ./"$BIN_NAME" "$@" >> "$LOG" 2>&1
 EXIT_CODE=$?
 echo "${BIN_NAME} exit code: $EXIT_CODE (128 + n: killed by signal n)" >> "$LOG"
 exit "$EXIT_CODE"

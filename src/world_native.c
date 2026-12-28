@@ -81,6 +81,10 @@ static WorldVideoLayer drawn_layers[3];
 static uint8_t drawn_sprites[2048];
 static uint32_t drawn_colors[1024];
 static unsigned shown_fps, shown_speed;
+/* INTHEHUNT_PROFILE=1: a 'profile:' line on stderr every 120 frames (see the main loop). */
+static int profile_on, prof_n;
+static double prof_acc[9];
+static LARGE_INTEGER prof_start, prof_from;
 static unsigned word(const uint8_t *p);
 
 /* The sea boundary also covers static, non-rippled stage-three water. */
@@ -232,9 +236,29 @@ static int scene_scale(void)
     return 1;
 }
 
+/* Pandory DX: with the effects off, the picture is the arcade's own scanline drawing (draw_captured_pixels) copied as it is.
+   The enhanced scene renderer would redraw the same picture at about 25 ms a frame on the Cortex-A7. */
+static int plain_picture(void)
+{
+#ifdef INTHEHUNT_PANDORY
+#ifdef INTHEHUNT_PANDORY_TEST
+    static int off = -1;
+    if (off < 0) off = getenv("INTHEHUNT_PLAIN") && *getenv("INTHEHUNT_PLAIN") == '0';
+    if (off) return 0;
+#endif
+    return !settings.fx_enable && !settings.crt_shader;
+#else
+    return 0;
+#endif
+}
+
 /* Render the enhanced picture, or copy the plain one. Returns K. */
 static int enhance(const uint32_t *source, uint32_t *target, uint32_t time, int k, double alpha)
 {
+    if (plain_picture()) {
+        memcpy(target, source, sizeof(uint32_t) * frame_w * 240);
+        return 1;
+    }
     WorldSceneFx fx = settings.fx_enable ? scene_effects() : (WorldSceneFx){0};
     fx.smooth = 1;
     fx.interp = 0;
@@ -524,7 +548,7 @@ static void sound_frame_body(void);
 /* The mixer's decaying filters and echo tails reach denormal floats, which
    the FPU processes about a hundred times more slowly. Flush them to zero
    (far below 16-bit output precision) for the mixer only. */
-static void sound_frame(void)
+static void sound_frame_inner(void)
 {
 #if defined(__SSE__)
     unsigned csr = _mm_getcsr();
@@ -541,6 +565,19 @@ static void sound_frame(void)
 #else
     sound_frame_body();
 #endif
+}
+
+/* The sound board and mixer of one board frame, timed for the profile line. */
+static double prof_sound_ms;
+static void sound_frame(void)
+{
+    LARGE_INTEGER a, b, hz;
+    if (!profile_on) { sound_frame_inner(); return; }
+    QueryPerformanceCounter(&a);
+    sound_frame_inner();
+    QueryPerformanceCounter(&b);
+    QueryPerformanceFrequency(&hz);
+    prof_sound_ms += (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)hz.QuadPart;
 }
 
 static void sound_frame_body(void)
@@ -2099,6 +2136,8 @@ load_game_data:
         fprintf(stderr, "Could not save native settings.\n");
     fprintf(stderr, "Timing policy: %s (pass costs fitted to MAME measurements).\n",
             world_timing_mode_label(settings.timing_mode));
+    profile_on = getenv("INTHEHUNT_PROFILE") && *getenv("INTHEHUNT_PROFILE") == '1';
+    fprintf(stderr, "profile: %s\n", profile_on ? "on (frame timing every 120 frames)" : "off (set INTHEHUNT_PROFILE=1 in the launcher)");
     sound_power_on();
     if (headless) {
         headless_run(dir, headless, timing_override);
@@ -2239,6 +2278,7 @@ load_game_data:
         /* Board deadlines advance only by elapsed arcade vblanks. Display
            refreshes may repeat a state, but never stage the next input frame. */
         QueryPerformanceCounter(&now);
+        prof_start = now;
         /* WORLD_TEST_VRR=1 (developer): request VRR in a window, to exercise
            the fixed-refresh detection without taking over the display. */
         static int test_vrr = -1;
@@ -2285,22 +2325,22 @@ load_game_data:
             ++passes;
         }
         LARGE_INTEGER after_tick, after_submit, after_present;
-        if (pacing_log) QueryPerformanceCounter(&after_tick);
+        if (pacing_log || profile_on) QueryPerformanceCounter(&after_tick);
         if (advanced) {
             capture_video();
-            if (frame_w > WORLD_VIEW_ARCADE_WIDTH) draw_captured_pixels();
-            scene_submit();
+            if (frame_w > WORLD_VIEW_ARCADE_WIDTH || plain_picture()) draw_captured_pixels();
+            if (!plain_picture()) scene_submit();
         }
         /* Hold original multi-vblank slowdown frames. On extra display
            refreshes only the camera can advance beyond the newest pose. */
         double phase = vrr ? 0.0 : (camera_display_time(now.QuadPart,rate.QuadPart) - last_tick) / period;
         scene_alpha = 1.0 + (elapsed_board_frames == 1 ? fmin(1.0,fmax(0.0,phase)) : 0.0);
-        if (pacing_log) QueryPerformanceCounter(&after_submit);
+        if (pacing_log || profile_on) QueryPerformanceCounter(&after_submit);
         beam_step();
         present_game(pixels);
         ++presented;
+        if (pacing_log || profile_on) QueryPerformanceCounter(&after_present);
         if (pacing_log) {
-            QueryPerformanceCounter(&after_present);
             fprintf(pacing_log,"cost %d %.3f %.3f %.3f",advanced,
                     (after_tick.QuadPart-now.QuadPart)*1000.0/rate.QuadPart,
                     (after_submit.QuadPart-after_tick.QuadPart)*1000.0/rate.QuadPart,
@@ -2325,6 +2365,28 @@ load_game_data:
         world_audio_output_pump();
         world_window_wait_vblank();
         QueryPerformanceCounter(&now);
+        if (profile_on) {
+            /* profile: logic = the board ticks, scene = capture and submit, present = enhance and window present,
+               wait = the display wait; a frame is late when its work alone passed one 60 Hz frame. */
+            double q = 1000.0 / (double)rate.QuadPart;
+            double t0 = (after_tick.QuadPart - prof_start.QuadPart) * q, t1 = (after_submit.QuadPart - after_tick.QuadPart) * q;
+            double t2 = (after_present.QuadPart - after_submit.QuadPart) * q, tw = (now.QuadPart - after_present.QuadPart) * q;
+            if (t0 + t1 + t2 + tw > 100.0) prof_n = 0;           /* a pause or a menu: start the window again */
+            else {
+                if (!prof_n) { memset(prof_acc, 0, sizeof prof_acc); prof_from = prof_start; prof_sound_ms = 0; }
+                prof_acc[0] += t0; prof_acc[1] += t1; prof_acc[2] += t2; prof_acc[3] += tw;
+                if (t0 + t1 + t2 > prof_acc[4]) prof_acc[4] = t0 + t1 + t2;
+                if (t0 + t1 + t2 > 16.0) prof_acc[5] += 1.0;
+                for (int j = 0; j < 3; ++j) prof_acc[6 + j] += present_profile_ms[j];
+                if (++prof_n == 120) {
+                    double prof_snd_acc = prof_sound_ms;
+                    double secs = (double)(now.QuadPart - prof_from.QuadPart) * q / 1000.0;
+                    fprintf(stderr, "profile: %.1f fps | logic %.1f (sound %.1f) scene %.1f present %.1f (render %.1f overlay %.1f window %.1f) | wait %.1f ms a frame | worst %.1f ms | %d of 120 late\n",
+                            120.0 / secs, prof_acc[0] / 120, prof_snd_acc / 120, prof_acc[1] / 120, prof_acc[2] / 120, prof_acc[6] / 120, prof_acc[7] / 120, prof_acc[8] / 120, prof_acc[3] / 120, prof_acc[4], (int)prof_acc[5]);
+                    prof_n = 0;
+                }
+            }
+        }
         if (now.QuadPart - counted_from >= rate.QuadPart / 2) {
             double seconds = (double)(now.QuadPart - counted_from) / (double)rate.QuadPart;
             shown_fps = (unsigned)(presented / seconds + 0.5);
