@@ -568,7 +568,14 @@ static void sound_frame_inner(void)
 }
 
 /* The sound board and mixer of one board frame, timed for the profile line. */
-static double prof_sound_ms;
+static double prof_scene_part[2];   /* capture_video, draw_captured_pixels */
+static double prof_sound_ms, prof_snd_part[4];   /* parts: PCM chip, FM chip, mixer, sound CPU */
+static double prof_now_ms(void)
+{
+    LARGE_INTEGER c, hz;
+    QueryPerformanceCounter(&c); QueryPerformanceFrequency(&hz);
+    return (double)c.QuadPart * 1000.0 / (double)hz.QuadPart;
+}
 static void sound_frame(void)
 {
     LARGE_INTEGER a, b, hz;
@@ -620,10 +627,13 @@ static void sound_frame_body(void)
     while (done < frames) {
         unsigned count = (unsigned)((timer_period - sound_timer_phase + 14318180) / 14318181);
         if (count > frames - done) count = frames - done;
+        double pt0 = profile_on ? prof_now_ms() : 0, pt1, pt2;
         if(settings.spatial_audio)world_ga20_render_voices(&pcm,voices,count);
         else world_ga20_render(&pcm,mono,count);
+        if (profile_on) { pt1 = prof_now_ms(); prof_snd_part[0] += pt1 - pt0; }
         if(settings.spatial_audio)world_ym_render_stereo(fm,count);
         else world_ym_render(fm,count);
+        if (profile_on) { pt2 = prof_now_ms(); prof_snd_part[1] += pt2 - pt1; pt0 = pt2; }
         for(unsigned i=0;i<count;++i){
             if(!settings.spatial_audio){
                 float sum=pcm_gain*mono[i]+fm_gain*fm[i];
@@ -663,10 +673,12 @@ static void sound_frame_body(void)
         }
         done += count;
         sound_timer_phase += (uint64_t)count * 14318181;
+        if (profile_on) { pt1 = prof_now_ms(); prof_snd_part[2] += pt1 - pt0; pt0 = pt1; }
         if (sound_timer_phase >= timer_period) {
             sound_timer_phase -= timer_period;
             world_audio_tick(sound_state, sound_rom, &sound_bus);
         }
+        if (profile_on) prof_snd_part[3] += prof_now_ms() - pt0;
     }
     if (!sound_device) return;
     /* Dynamic rate control: the video clock paces the game, so stretch or
@@ -760,6 +772,135 @@ static void capture_video(void)
     for (unsigned i = 0; i < 1024; ++i) colors[i] = world_video_rgb(word(palette + 2*i));
     memcpy(drawn_layers, layers, sizeof drawn_layers);
 }
+
+#ifdef INTHEHUNT_PANDORY
+/* Pandory DX: one frame behind on a second core. The arcade-width picture is drawn from a snapshot of what capture_video
+ * took (tiles, sprites, palette, layers) by a worker thread while the main thread runs the next board frame, then shown
+ * one frame later (about 17 ms more input delay). Only the drawing moves: the board, the sound CPU and every write to the
+ * game's memory stay on the main thread. INTHEHUNT_PIPE=0 draws on the main thread; INTHEHUNT_PIPE_CHECK=1 also redraws
+ * every frame on the main thread and compares (a race would show as a mismatch in the log). */
+#include <pthread.h>
+#include <semaphore.h>
+typedef struct {
+    uint8_t tiles[65536], sprites[2048];
+    uint32_t colors[1024];
+    WorldVideoLayer layers[3];
+    uint16_t video_control;
+} PipeJob;
+static PipeJob pipe_job[2];
+static uint32_t pipe_pixels[2][WORLD_VIEW_ARCADE_WIDTH * WORLD_VIEW_HEIGHT];
+static sem_t pipe_go, pipe_done;
+static pthread_t pipe_thread;
+static int pipe_started, pipe_quit, pipe_busy = -1, pipe_pending = -1, pipe_ready = -1, pipe_enabled = -1, pipe_check;
+static unsigned long pipe_frames, pipe_mismatches;
+
+static void pipe_draw(const PipeJob *job, uint32_t *out)
+{
+    for (unsigned y = 0; y < WORLD_VIEW_HEIGHT; ++y) {
+        uint16_t line[WORLD_VIEW_ARCADE_WIDTH];
+        world_video_scanline(line, y, job->tiles, gfx1, gfx2, job->sprites, job->layers, job->video_control,
+                             WORLD_VIEW_ARCADE_WIDTH, 0);
+        uint32_t *row = out + y * WORLD_VIEW_ARCADE_WIDTH;
+        for (unsigned x = 0; x < WORLD_VIEW_ARCADE_WIDTH; ++x) row[x] = job->colors[line[x] & 1023];
+    }
+}
+
+static void *pipe_worker(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        sem_wait(&pipe_go);
+        if (pipe_quit) break;
+        pipe_draw(&pipe_job[pipe_busy], pipe_pixels[pipe_busy]);
+        sem_post(&pipe_done);
+    }
+    return NULL;
+}
+
+static void pipe_take(PipeJob *job)
+{
+    memcpy(job->tiles, tiles, sizeof job->tiles);
+    memcpy(job->sprites, drawn_sprites, sizeof job->sprites);
+    memcpy(job->colors, drawn_colors, sizeof job->colors);
+    memcpy(job->layers, drawn_layers, sizeof job->layers);
+    job->video_control = (uint16_t)word(ram + 0x8b28);
+}
+
+/* The pipeline suits the plain arcade-width picture only (no wing columns, so no wing mirroring and no shadow tables). */
+static int pipe_usable(void)
+{
+    if (pipe_enabled < 0) pipe_enabled = !(getenv("INTHEHUNT_PIPE") && *getenv("INTHEHUNT_PIPE") == '0');
+    return pipe_enabled && plain_picture() && frame_w == WORLD_VIEW_ARCADE_WIDTH && world_view_width() == WORLD_VIEW_ARCADE_WIDTH &&
+           !world_view_wing_mirror();
+}
+
+/* Finish the frame being drawn: it becomes the one to show. */
+static void pipe_wait(void)
+{
+    if (pipe_pending < 0) return;
+    sem_wait(&pipe_done);
+    if (pipe_check) {
+        static uint32_t again[WORLD_VIEW_ARCADE_WIDTH * WORLD_VIEW_HEIGHT];
+        pipe_draw(&pipe_job[pipe_pending], again);
+        ++pipe_frames;
+        if (memcmp(again, pipe_pixels[pipe_pending], sizeof again) && pipe_mismatches++ < 5)
+            fprintf(stderr, "pipeline check: frame %lu differs from the main-thread drawing\n", pipe_frames);
+        if (pipe_frames % 600 == 0) fprintf(stderr, "pipeline check: %lu frames, %lu mismatches\n", pipe_frames, pipe_mismatches);
+    }
+    pipe_ready = pipe_pending;
+    pipe_pending = -1;
+}
+
+/* Hand the frame capture_video just took to the worker (the first one after a break is drawn here, so there is a picture). */
+static void pipe_kick(void)
+{
+    if (!pipe_started) {
+        pipe_check = getenv("INTHEHUNT_PIPE_CHECK") && *getenv("INTHEHUNT_PIPE_CHECK") == '1';
+        if (sem_init(&pipe_go, 0, 0) || sem_init(&pipe_done, 0, 0) || pthread_create(&pipe_thread, NULL, pipe_worker, NULL)) {
+            pipe_enabled = 0;
+            fprintf(stderr, "pipeline: no worker thread, drawing on the main thread\n");
+            return;
+        }
+        pipe_started = 1;
+        fprintf(stderr, "pipeline: on (drawing on a second core, one frame behind)%s\n", pipe_check ? ", checked" : "");
+    }
+    int b = pipe_ready == 0 ? 1 : 0;
+    pipe_take(&pipe_job[b]);
+    if (pipe_ready < 0) {
+        pipe_draw(&pipe_job[b], pipe_pixels[b]);
+        pipe_ready = b;
+        return;
+    }
+    pipe_busy = pipe_pending = b;
+    sem_post(&pipe_go);
+}
+
+/* Drop out of the pipeline (menu, pause, another picture size): finish what is running; the next frame starts again. */
+static void pipe_drain(void)
+{
+    pipe_wait();
+    pipe_ready = -1;
+}
+
+static void pipe_stop(void)
+{
+    if (!pipe_started) return;
+    pipe_drain();
+    pipe_quit = 1;
+    sem_post(&pipe_go);
+    pthread_join(pipe_thread, NULL);
+    pipe_started = 0;
+    if (pipe_check) fprintf(stderr, "pipeline check: %lu frames, %lu mismatches\n", pipe_frames, pipe_mismatches);
+}
+#else
+static int pipe_usable(void) { return 0; }
+static void pipe_wait(void) {}
+static void pipe_kick(void) {}
+static void pipe_drain(void) {}
+static void pipe_stop(void) {}
+static const int pipe_ready = -1;
+static uint32_t pipe_pixels[2][1];
+#endif
 
 static void draw_captured_pixels(void)
 {
@@ -2244,6 +2385,7 @@ load_game_data:
                 hold_input = 1;
             }
         } else if (menu.open) {
+            pipe_drain();
             unsigned result = menu_frame(paused_frame, menu_held, toggle, rising, gamepad);
             if (result & WORLD_MENU_QUIT) break;
             if (result & WORLD_MENU_TITLE) {
@@ -2268,6 +2410,7 @@ load_game_data:
             continue;
         }
         if (rising && !menu.open) {
+            pipe_drain();
             world_gpu_request_vrr(0);
             draw_captured_pixels();
             memcpy(paused_frame, pixels, sizeof paused_frame);
@@ -2327,8 +2470,15 @@ load_game_data:
         LARGE_INTEGER after_tick, after_submit, after_present;
         if (pacing_log || profile_on) QueryPerformanceCounter(&after_tick);
         if (advanced) {
+            double sc0 = profile_on ? prof_now_ms() : 0;
             capture_video();
-            if (frame_w > WORLD_VIEW_ARCADE_WIDTH || plain_picture()) draw_captured_pixels();
+            double sc1 = profile_on ? prof_now_ms() : 0;
+            if (pipe_usable()) { pipe_wait(); pipe_kick(); }
+            else {
+                pipe_drain();
+                if (frame_w > WORLD_VIEW_ARCADE_WIDTH || plain_picture()) draw_captured_pixels();
+            }
+            if (profile_on) { prof_scene_part[0] += sc1 - sc0; prof_scene_part[1] += prof_now_ms() - sc1; }
             if (!plain_picture()) scene_submit();
         }
         /* Hold original multi-vblank slowdown frames. On extra display
@@ -2337,7 +2487,7 @@ load_game_data:
         scene_alpha = 1.0 + (elapsed_board_frames == 1 ? fmin(1.0,fmax(0.0,phase)) : 0.0);
         if (pacing_log || profile_on) QueryPerformanceCounter(&after_submit);
         beam_step();
-        present_game(pixels);
+        present_game(pipe_ready >= 0 ? pipe_pixels[pipe_ready] : pixels);
         ++presented;
         if (pacing_log || profile_on) QueryPerformanceCounter(&after_present);
         if (pacing_log) {
@@ -2373,7 +2523,7 @@ load_game_data:
             double t2 = (after_present.QuadPart - after_submit.QuadPart) * q, tw = (now.QuadPart - after_present.QuadPart) * q;
             if (t0 + t1 + t2 + tw > 100.0) prof_n = 0;           /* a pause or a menu: start the window again */
             else {
-                if (!prof_n) { memset(prof_acc, 0, sizeof prof_acc); prof_from = prof_start; prof_sound_ms = 0; }
+                if (!prof_n) { memset(prof_acc, 0, sizeof prof_acc); prof_from = prof_start; prof_sound_ms = 0; memset(prof_snd_part, 0, sizeof prof_snd_part); memset(prof_scene_part, 0, sizeof prof_scene_part); }
                 prof_acc[0] += t0; prof_acc[1] += t1; prof_acc[2] += t2; prof_acc[3] += tw;
                 if (t0 + t1 + t2 > prof_acc[4]) prof_acc[4] = t0 + t1 + t2;
                 if (t0 + t1 + t2 > 16.0) prof_acc[5] += 1.0;
@@ -2381,8 +2531,8 @@ load_game_data:
                 if (++prof_n == 120) {
                     double prof_snd_acc = prof_sound_ms;
                     double secs = (double)(now.QuadPart - prof_from.QuadPart) * q / 1000.0;
-                    fprintf(stderr, "profile: %.1f fps | logic %.1f (sound %.1f) scene %.1f present %.1f (render %.1f overlay %.1f window %.1f) | wait %.1f ms a frame | worst %.1f ms | %d of 120 late\n",
-                            120.0 / secs, prof_acc[0] / 120, prof_snd_acc / 120, prof_acc[1] / 120, prof_acc[2] / 120, prof_acc[6] / 120, prof_acc[7] / 120, prof_acc[8] / 120, prof_acc[3] / 120, prof_acc[4], (int)prof_acc[5]);
+                    fprintf(stderr, "profile: %.1f fps | logic %.1f (sound %.1f = pcm %.1f fm %.1f mix %.1f cpu %.1f) scene %.1f (capture %.1f draw/wait %.1f) present %.1f (render %.1f overlay %.1f window %.1f) | wait %.1f ms a frame | worst %.1f ms | %d of 120 late\n",
+                            120.0 / secs, prof_acc[0] / 120, prof_snd_acc / 120, prof_snd_part[0] / 120, prof_snd_part[1] / 120, prof_snd_part[2] / 120, prof_snd_part[3] / 120, prof_acc[1] / 120, prof_scene_part[0] / 120, prof_scene_part[1] / 120, prof_acc[2] / 120, prof_acc[6] / 120, prof_acc[7] / 120, prof_acc[8] / 120, prof_acc[3] / 120, prof_acc[4], (int)prof_acc[5]);
                     prof_n = 0;
                 }
             }
@@ -2396,6 +2546,7 @@ load_game_data:
         }
     }
 end_loop:
+    pipe_stop();
     save_scores();
     if (pacing_log) fclose(pacing_log);
     timeEndPeriod(1);

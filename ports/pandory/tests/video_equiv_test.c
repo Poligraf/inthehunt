@@ -31,6 +31,9 @@ int main(int argc, char **argv)
     /* sparse bits: about one pen in three is transparent, so both the opaque and the transparent paths run */
     for (size_t i = 0; i < sizeof gfx1; ++i) gfx1[i] = (uint8_t)(rnd() & rnd() | (rnd() & 0x11));
     for (size_t i = 0; i < sizeof gfx2; ++i) gfx2[i] = (uint8_t)(rnd() & rnd() | (rnd() & 0x11));
+    /* rows with all four planes zero: a whole transparent 8-pixel row (and 16-pixel half row of a sprite) */
+    for (size_t r = 0; r < 0x80000; ++r) if (rnd() % 4 == 0) for (int p = 0; p < 4; ++p) gfx1[r + p * 0x80000] = 0;
+    for (size_t r = 0; r < 0x100000; ++r) if (rnd() % 4 == 0) for (int p = 0; p < 4; ++p) gfx2[r + p * 0x100000] = 0;
     for (int i = 0; i < 4; ++i) {
         for (size_t j = 0; j < sizeof shadow_pages[i]; ++j) shadow_pages[i][j] = (uint8_t)rnd();
         for (int j = 0; j < 64; ++j) shadow_rows[i][j] = (uint8_t)(rnd() % 3);

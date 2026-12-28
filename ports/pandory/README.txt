@@ -23,6 +23,14 @@ SCREEN
   Not on this device: the CRT shader presets and the lighting effects (they need Direct3D 12).
   INTHEHUNT_SCALE=integer|fit|stretch (set in the launcher) changes how the picture is placed.
 
+SPEED AND SOUND
+  The picture is drawn on a second core, one frame behind the game (about 17 ms more delay), so the game keeps 60 pictures
+  a second (the panel really runs at 59.5 Hz and the game follows it). INTHEHUNT_PIPE=0 in the launcher draws on the first core.
+  Sound is the original arcade mix (PCM chip and FM chip). The added underwater ambience of the Windows version is off by default
+  here because it costs about 3 ms a frame; it is still in the sound options. A "world/native-settings.ini" written by an
+  earlier build keeps its old values: delete that file once to get the new defaults.
+  INTHEHUNT_PROFILE=1 (set in the launcher of this test build) writes a frame-timing line to inthehunt.log every 120 frames.
+
 FILES IT CREATES
   world/ (imported data), world/native-settings.ini (settings), world/scores-*.dat (high scores), inthehunt.log.
   Delete "world" to import again. An empty file named "nolog" here stops the log.

@@ -75,6 +75,23 @@ WorldVideoPixel world_video_playfields(const uint8_t *tiles, const uint8_t *gfx1
     return pixel;
 }
 
+/* Eight pens from four plane bytes at once: nibble p of the result is the pen of the p-th pixel of the 8-pixel row.
+ * spread_msb puts the byte's bit 7 in nibble 0 (a row drawn as stored), spread_lsb its bit 0 (a mirrored row). */
+static uint32_t spread_msb[256], spread_lsb[256];
+static void build_spread(void)
+{
+    if (spread_msb[255]) return;
+    for (unsigned b = 0; b < 256; ++b) {
+        uint32_t m = 0, l = 0;
+        for (unsigned p = 0; p < 8; ++p) {
+            m |= ((b >> (7 - p)) & 1u) << (4 * p);
+            l |= ((b >> p) & 1u) << (4 * p);
+        }
+        spread_msb[b] = m;
+        spread_lsb[b] = l;
+    }
+}
+
 /* Playfield columns inside the arcade picture (picture x in [xa, xb), written to output[x - left]): the same result as
  * world_video_playfields for each of them, but the tile cell and its four plane bytes are read once for every run of up
  * to 8 columns instead of once per pixel. Wing mirroring only touches columns outside 0..319, so it cannot apply here. */
@@ -82,6 +99,7 @@ static void playfield_runs(uint16_t *output, uint8_t *priority, int left, int xa
                            const uint8_t *tiles, const uint8_t *gfx1,
                            const WorldVideoLayer layers[3], uint16_t video_control, unsigned y)
 {
+    build_spread();
     for (int x = xa; x < xb; ++x) { output[x - left] = 0; priority[x - left] = 0; }
     for (int layer = 2; layer >= 0; --layer) {
         unsigned master = layers[layer].master;
@@ -99,13 +117,14 @@ static void playfield_runs(uint16_t *output, uint8_t *priority, int left, int xa
                 unsigned attr = word(tile + 2);
                 unsigned pen_y = (attr & 0x400) ? ~sy : sy;
                 const uint8_t *row = gfx1 + (word(tile) & 0xffffu) * 8 + (pen_y & 7);
-                unsigned b0 = row[0], b1 = row[0x80000], b2 = row[0x100000], b3 = row[0x180000];
-                unsigned bank = ((attr & 0x7f) | ((video_control >> 7) & 0x180)) * 16;
                 int flip = (attr & 0x200) != 0, behind_sprites = (attr & 0x100) != 0, half = (attr & 0x80) != 0;
+                const uint32_t *spread = flip ? spread_lsb : spread_msb;
+                uint32_t pens = spread[row[0]] | spread[row[0x80000]] << 1 | spread[row[0x100000]] << 2 | spread[row[0x180000]] << 3;
+                if (!pens && layer != 2) { x += run; continue; }          /* a transparent row of an upper layer */
+                unsigned bank = ((attr & 0x7f) | ((video_control >> 7) & 0x180)) * 16;
+                unsigned first = sx & 7;
                 for (int k = 0; k < run; ++k) {
-                    unsigned px = flip ? ~(sx + (unsigned)k) : sx + (unsigned)k, shift = 7 - (px & 7);
-                    unsigned pen = ((b0 >> shift) & 1u) | (((b1 >> shift) & 1u) << 1) |
-                                   (((b2 >> shift) & 1u) << 2) | (((b3 >> shift) & 1u) << 3);
+                    unsigned pen = (pens >> (4 * (first + (unsigned)k))) & 15u;
                     if (!pen && layer != 2) continue;
                     output[x + k - left] = (uint16_t)(bank + pen);
                     if (pen && (behind_sprites || (half && pen >= 8))) priority[x + k - left] = 1;
@@ -120,21 +139,21 @@ static void sprite_row(uint16_t *output, uint8_t *priority, const uint8_t *gfx2,
                        unsigned code, unsigned local_y, int left, int flip_x,
                        unsigned bank, int behind, int clip_left, int clip_right)
 {
-    /* The four plane bytes of each 8-pixel half of the row, read once (the same bits world_video_sprite_pen picks). */
-    unsigned plane_byte[2][4];
+    /* The eight pens of each 8-pixel half of the row, read once (the same bits world_video_sprite_pen picks). */
+    uint32_t half_pens[2];
+    build_spread();
     for (unsigned half = 0; half < 2; ++half) {
         const uint8_t *row = gfx2 + (code & 0x7fff) * 32 + (local_y & 15) + half * 16;
-        for (unsigned plane = 0; plane < 4; ++plane) plane_byte[half][plane] = row[plane * 0x100000];
+        half_pens[half] = spread_msb[row[0]] | spread_msb[row[0x100000]] << 1 | spread_msb[row[0x200000]] << 2 | spread_msb[row[0x300000]] << 3;
     }
+    if (!half_pens[0] && !half_pens[1]) return;                  /* fully transparent row */
     for (int col = 0; col < 16; ++col) {
         int x = left + col;
         if (x < clip_left || x >= clip_right) continue;
         unsigned slot = (unsigned)(x - clip_left);
         if (priority[slot] == 2) continue;
-        unsigned px = (unsigned)(flip_x ? 15 - col : col), shift = 7 - (px & 7);
-        const unsigned *bytes = plane_byte[(px >> 3) & 1];
-        unsigned pen = ((bytes[0] >> shift) & 1u) | (((bytes[1] >> shift) & 1u) << 1) |
-                       (((bytes[2] >> shift) & 1u) << 2) | (((bytes[3] >> shift) & 1u) << 3);
+        unsigned px = (unsigned)(flip_x ? 15 - col : col);
+        unsigned pen = (half_pens[(px >> 3) & 1] >> (4 * (px & 7))) & 15u;
         if (!pen) continue;
         if (!behind || !priority[slot]) output[slot] = (uint16_t)(bank * 16 + pen);
         /* The first opaque sprite pixel owns this position, even behind a tile. */

@@ -12,6 +12,17 @@ Branch `pandorydx` of Poligraf/inthehunt, on top of upstream tag v0.9.23.
 * `world_setup_pandory.c`: first-run import from `inthunt.zip` beside the game; `--import-rom <archive>` imports from a PC.
 * `world_gpu_none.c`: the Direct3D 12 view does not exist here (CRT presets, light transport answer "not available").
 
+## Speed (measured on the cabinet, 2026-12-28; `profile:` line, `INTHEHUNT_PROFILE=1`)
+Per frame, first build: logic 16-25 ms, scene renderer 20-26 ms, present 3 ms = 16 fps. Now 59.6 fps (display-locked), 0 late frames in 120.
+* effects off = the plain arcade picture (`plain_picture()` in `world_native.c`), no scene renderer;
+* `world_video.c`: playfield and sprites drawn in 8-pixel runs with a bit-spread table (30 -> 6 ms; `tests/video_equiv_test.sh`
+  compares it with upstream's code on random data, plus six or more mutants, also run on ARM under qemu);
+* FM resampler: the 64-bit division by a double division, exact (`tests/ym_divide_test.c`);
+* sound: the original arcade mix by default (the added ambience was 2.5 ms plus 1 ms in the PCM chip);
+* the drawing runs on a worker thread, one frame behind (`pipe_*` in `world_native.c`); `INTHEHUNT_PIPE=0` turns it off,
+  `INTHEHUNT_PIPE_CHECK=1` redraws every frame on the main thread and compares (3352 frames on the cabinet, 0 mismatches).
+* PGO (`pgo.sh gen|collect|use`, trained on the cabinet): no gain measured (FM 5.3 -> 5.8 ms, drawing 6.1 -> 6.1 ms): not used.
+
 ## Build (Linaro GCC 6.3.1, device's SDL 2.0.7)
     sh ports/pandory/build.sh            # device build into build/pandory, SDK default /opt/pandorydx
     sh ports/pandory/package.sh          # zip in dist/

@@ -156,7 +156,11 @@ void world_settings_defaults(WorldSettings *settings)
     settings->ambience_volume = 70;
     settings->fm_volume = 100;
     settings->pcm_volume = 100;
+#ifdef INTHEHUNT_PANDORY
+    settings->spatial_audio = 0;     /* Pandory DX: the original arcade mix; the added ambience costs about 3 ms a frame there */
+#else
     settings->spatial_audio = 1;
+#endif
     settings->dip_lives = 1;         /* factory: 3 submarines */
     settings->dip_difficulty = 2;    /* factory: normal */
     settings->dip_demo_sound = 1;

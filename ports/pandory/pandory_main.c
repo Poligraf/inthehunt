@@ -78,8 +78,27 @@ static void install_crash_note(void)
     for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; ++i) sigaction(sigs[i], &sa, NULL);
 }
 
+#ifdef INTHEHUNT_PGO_GEN
+/* Training build (pgo.sh gen): the profile goes under <game folder>/gcov, and a stop signal writes it out before the exit. */
+extern void __gcov_dump(void);
+static void pgo_stop(int sig) { (void)sig; __gcov_dump(); _exit(0); }
+static void pgo_setup(void)
+{
+    char cwd[400], path[420];
+    if (!getcwd(cwd, sizeof cwd)) return;
+    snprintf(path, sizeof path, "%s/gcov", cwd);
+    setenv("GCOV_PREFIX", path, 1);
+    setenv("GCOV_PREFIX_STRIP", "0", 1);
+    signal(SIGTERM, pgo_stop);
+    signal(SIGINT, pgo_stop);
+}
+#endif
+
 int main(int argc, char **argv)
 {
+#ifdef INTHEHUNT_PGO_GEN
+    pgo_setup();
+#endif
     install_crash_note();
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stderr, NULL, _IOLBF, 0);

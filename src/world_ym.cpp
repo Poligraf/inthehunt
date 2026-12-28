@@ -60,8 +60,11 @@ static void render(int32_t *output, size_t count,bool stereo)
             remaining -= duration;
             tick_remaining -= duration;
         }
-        if(!stereo)output[frame]=int32_t((integral[0]+integral[1])*2/(int64_t(14318181)*5));
-        else for(int ch=0;ch<2;++ch)output[frame*2+ch]=int32_t(integral[ch]*4/(int64_t(14318181)*5));
+        /* The quotients are integer divisions truncated toward zero. The numerators stay below 2^53 (a 32-bit chip sample
+           times 14318181 times 4), and the divisor is a constant far from them, so a double division truncated the same
+           way gives the same integers (tests/ym_divide_test.c) and avoids the slow 64-bit division of 32-bit ARM. */
+        if(!stereo)output[frame]=int32_t(double((integral[0]+integral[1])*2)/71590905.0);
+        else for(int ch=0;ch<2;++ch)output[frame*2+ch]=int32_t(double(integral[ch]*4)/71590905.0);
     }
 }
 

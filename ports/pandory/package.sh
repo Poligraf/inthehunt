@@ -5,7 +5,7 @@ SDK=/opt/pandorydx
 [ "$1" = "--sdk" ] && SDK="$2"
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
 T="$SDK/existing_toolchain_gcc_6.3.1_linaro/bin/arm-linux-gnueabihf"
-BIN="$ROOT/build/pandory/bin/pandory/inthehunt/InTheHunt"
+BIN="${BIN:-$ROOT/build/pandory/bin/pandory/inthehunt/InTheHunt}"; ZIP="${ZIP:-$ROOT/dist/inthehunt.zip}"
 [ -f "$BIN" ] || { echo "build first: sh $HERE/build.sh" >&2; exit 1; }
 STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
 S="$STAGE/inthehunt"; mkdir -p "$S/pandory/inthehunt" "$S/roms_pandory/scripts" "$ROOT/dist"
@@ -14,6 +14,6 @@ cp "$HERE/README.txt" "$S/pandory/inthehunt/"
 cp -r "$ROOT/LICENSES" "$S/pandory/inthehunt/licenses"
 cp "$HERE/inthehunt.sh" "$S/roms_pandory/scripts/inthehunt.sh"
 chmod 755 "$S/pandory/inthehunt/InTheHunt" "$S/roms_pandory/scripts/inthehunt.sh"
-rm -f "$ROOT/dist/inthehunt.zip"
-(cd "$STAGE" && zip -r -X -q "$ROOT/dist/inthehunt.zip" inthehunt)
-echo "Wrote $ROOT/dist/inthehunt.zip"
+rm -f "$ZIP"
+(cd "$STAGE" && zip -r -X -q "$ZIP" inthehunt)
+echo "Wrote $ZIP"

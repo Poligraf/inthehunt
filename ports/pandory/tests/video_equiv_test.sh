@@ -17,7 +17,7 @@ run () { # <world_video.c to test> <label>
 run "$SRC/src/world_video.c" "real code" || exit 1
 if [ "$1" = mutants ]; then
 	n=0; bad=0
-	for m in 's/pen >= 8/pen >= 9/' 's/flip ? ~(sx + (unsigned)k) : sx + (unsigned)k/flip ? (sx + (unsigned)k) : sx + (unsigned)k/' 's/(pen_y \& 7)/((pen_y + 1) \& 7)/' 's/+ half \* 16;/+ half * 8;/' 's/(px >> 3) \& 1/(px >> 4) \& 1/' 's/run = 8 - (int)(sx \& 7)/run = 9 - (int)(sx \& 7)/'; do
+	for m in 's/behind_sprites || (half \&\& pen >= 8)/behind_sprites || (half \&\& pen >= 9)/' 's/flip ? spread_lsb : spread_msb/flip ? spread_msb : spread_lsb/' 's/(pen_y \& 7)/((pen_y + 1) \& 7)/' 's/+ half \* 16;/+ half * 8;/' 's/(px >> 3) \& 1\]/(px >> 4) \& 1]/' 's/run = 8 - (int)(sx \& 7)/run = 9 - (int)(sx \& 7)/' 's/first = sx \& 7/first = (sx + 1) \& 7/' 's/if (!pens \&\& layer != 2) { x += run; continue; }/if (!pens) { x += run; continue; }/'; do
 		n=$((n + 1)); sed "$m" "$SRC/src/world_video.c" > "$W/mut.c"
 		if cmp -s "$W/mut.c" "$SRC/src/world_video.c"; then echo "mutant $n: NOT APPLIED"; bad=1; continue; fi
 		if run "$W/mut.c" "mutant $n" 4000 >/dev/null; then echo "mutant $n: NOT DETECTED"; bad=1; else echo "mutant $n: detected"; fi
