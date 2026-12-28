@@ -75,16 +75,66 @@ WorldVideoPixel world_video_playfields(const uint8_t *tiles, const uint8_t *gfx1
     return pixel;
 }
 
+/* Playfield columns inside the arcade picture (picture x in [xa, xb), written to output[x - left]): the same result as
+ * world_video_playfields for each of them, but the tile cell and its four plane bytes are read once for every run of up
+ * to 8 columns instead of once per pixel. Wing mirroring only touches columns outside 0..319, so it cannot apply here. */
+static void playfield_runs(uint16_t *output, uint8_t *priority, int left, int xa, int xb,
+                           const uint8_t *tiles, const uint8_t *gfx1,
+                           const WorldVideoLayer layers[3], uint16_t video_control, unsigned y)
+{
+    for (int x = xa; x < xb; ++x) { output[x - left] = 0; priority[x - left] = 0; }
+    for (int layer = 2; layer >= 0; --layer) {
+        unsigned master = layers[layer].master;
+        if (master & 0x10) continue;
+        unsigned sy = (y + 136 + layers[layer].scroll_y) & 511;
+        unsigned scroll = layers[layer].scroll_x;
+        if (master & 0x40) scroll = word(tiles + 0xf400 + layer * 0x400 + sy * 2);
+        int offset = 80 + (int)scroll - 2 * layer + ((master & 4) ? 256 : 0);
+        for (int x = xa; x < xb; ) {
+            unsigned sx = (unsigned)(x + offset);
+            int run = 8 - (int)(sx & 7);
+            if (run > xb - x) run = xb - x;
+            const uint8_t *tile = world_tile_entry(tiles, master, sx, sy);
+            if (tile) {
+                unsigned attr = word(tile + 2);
+                unsigned pen_y = (attr & 0x400) ? ~sy : sy;
+                const uint8_t *row = gfx1 + (word(tile) & 0xffffu) * 8 + (pen_y & 7);
+                unsigned b0 = row[0], b1 = row[0x80000], b2 = row[0x100000], b3 = row[0x180000];
+                unsigned bank = ((attr & 0x7f) | ((video_control >> 7) & 0x180)) * 16;
+                int flip = (attr & 0x200) != 0, behind_sprites = (attr & 0x100) != 0, half = (attr & 0x80) != 0;
+                for (int k = 0; k < run; ++k) {
+                    unsigned px = flip ? ~(sx + (unsigned)k) : sx + (unsigned)k, shift = 7 - (px & 7);
+                    unsigned pen = ((b0 >> shift) & 1u) | (((b1 >> shift) & 1u) << 1) |
+                                   (((b2 >> shift) & 1u) << 2) | (((b3 >> shift) & 1u) << 3);
+                    if (!pen && layer != 2) continue;
+                    output[x + k - left] = (uint16_t)(bank + pen);
+                    if (pen && (behind_sprites || (half && pen >= 8))) priority[x + k - left] = 1;
+                }
+            }
+            x += run;
+        }
+    }
+}
+
 static void sprite_row(uint16_t *output, uint8_t *priority, const uint8_t *gfx2,
                        unsigned code, unsigned local_y, int left, int flip_x,
                        unsigned bank, int behind, int clip_left, int clip_right)
 {
+    /* The four plane bytes of each 8-pixel half of the row, read once (the same bits world_video_sprite_pen picks). */
+    unsigned plane_byte[2][4];
+    for (unsigned half = 0; half < 2; ++half) {
+        const uint8_t *row = gfx2 + (code & 0x7fff) * 32 + (local_y & 15) + half * 16;
+        for (unsigned plane = 0; plane < 4; ++plane) plane_byte[half][plane] = row[plane * 0x100000];
+    }
     for (int col = 0; col < 16; ++col) {
         int x = left + col;
         if (x < clip_left || x >= clip_right) continue;
         unsigned slot = (unsigned)(x - clip_left);
         if (priority[slot] == 2) continue;
-        unsigned pen = world_video_sprite_pen(gfx2, code, flip_x ? 15 - col : col, local_y);
+        unsigned px = (unsigned)(flip_x ? 15 - col : col), shift = 7 - (px & 7);
+        const unsigned *bytes = plane_byte[(px >> 3) & 1];
+        unsigned pen = ((bytes[0] >> shift) & 1u) | (((bytes[1] >> shift) & 1u) << 1) |
+                       (((bytes[2] >> shift) & 1u) << 2) | (((bytes[3] >> shift) & 1u) << 3);
         if (!pen) continue;
         if (!behind || !priority[slot]) output[slot] = (uint16_t)(bank * 16 + pen);
         /* The first opaque sprite pixel owns this position, even behind a tile. */
@@ -99,10 +149,18 @@ void world_video_scanline(uint16_t *output, unsigned y, const uint8_t *tiles,
 {
     uint8_t priority[WORLD_VIDEO_MAX_WIDTH];
     int right = left + (int)width;
-    for (unsigned x = 0; x < width; ++x) {
-        WorldVideoPixel pixel = world_video_playfields(tiles, gfx1, layers, video_control, left + (int)x, y);
-        output[x] = pixel.palette_index;
-        priority[x] = pixel.sprite_priority;
+    int fast_a = left > 0 ? left : 0, fast_b = right < WORLD_VIEW_ARCADE_WIDTH ? right : WORLD_VIEW_ARCADE_WIDTH;
+    if (fast_b <= fast_a) fast_a = fast_b = left;
+    for (int x = left; x < fast_a; ++x) {            /* wing columns: the general per-pixel path */
+        WorldVideoPixel pixel = world_video_playfields(tiles, gfx1, layers, video_control, x, y);
+        output[x - left] = pixel.palette_index;
+        priority[x - left] = pixel.sprite_priority;
+    }
+    if (fast_b > fast_a) playfield_runs(output, priority, left, fast_a, fast_b, tiles, gfx1, layers, video_control, y);
+    for (int x = fast_b > fast_a ? fast_b : fast_a; x < right; ++x) {
+        WorldVideoPixel pixel = world_video_playfields(tiles, gfx1, layers, video_control, x, y);
+        output[x - left] = pixel.palette_index;
+        priority[x - left] = pixel.sprite_priority;
     }
     if (video_control & 0x80) return;
 
